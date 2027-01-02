@@ -1,0 +1,116 @@
+# The workflow of the public CI repository (decision 0017). scripts/ci-run.sh copies it there. Its logs are public: it
+# prints nothing of the source, and hands the script's output back encrypted.
+name: ci-run
+run-name: "${{ inputs.script }} at ${{ inputs.ref }} [${{ inputs.id }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit to check out
+        required: true
+      script:
+        description: Script under ci/ to run
+        required: true
+      id:
+        description: Marker the caller uses to find this run
+        required: true
+      runners:
+        # The allow-list: GitHub refuses a dispatch with any value that is not one of these options.
+        description: Hosted runners to run it on
+        type: choice
+        default: '["ubuntu-24.04"]'
+        options:
+          - '["ubuntu-24.04"]'
+          - '["windows-2025"]'
+          - '["macos-15"]'
+          - '["ubuntu-24.04","windows-2025"]'
+          - '["ubuntu-24.04","macos-15"]'
+          - '["windows-2025","macos-15"]'
+          - '["ubuntu-24.04","windows-2025","macos-15"]'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-run-${{ inputs.id }}
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.runners) }}
+    runs-on: ${{ matrix.os }}
+    # Windows and macOS minutes are billed higher, so their limit is short.
+    timeout-minutes: ${{ matrix.os == 'ubuntu-24.04' && 150 || 30 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      SCRIPT: ${{ inputs.script }}
+    steps:
+      - name: Refuse a script outside ci/
+        run: |
+          case "$SCRIPT" in ci/*.sh) ;; *) echo "not ci/<name>.sh"; exit 1 ;; esac
+          case "${SCRIPT#ci/}" in .* | *[!A-Za-z0-9._-]*) echo "not ci/<name>.sh"; exit 1 ;; esac
+      - name: Keep LF line endings, which sh needs
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      # Not actions/checkout: it prints the commit's subject, and this log is public.
+      - name: Check out the private repository
+        env:
+          REF: ${{ inputs.ref }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+        run: |
+          exec >>"$RUNNER_TEMP/log" 2>&1
+          dir=$(mktemp -d)
+          # The read-only deploy key is on disk only for this step.
+          trap 'rm -rf "$dir"' EXIT
+          (umask 077 && printf '%s\n' "$DEPLOY_KEY" >"$dir/key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i '$dir/key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$dir/known_hosts'"
+          git init -q
+          git fetch -q --depth=1 git@github.com:mousedrivendev/parcae.git "$REF"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - name: Let the runner user use /dev/kvm
+        if: runner.os == 'Linux'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+      - name: Run the script
+        # Errors name source files, so everything goes to the encrypted log.
+        run: sh "$SCRIPT" >> "$RUNNER_TEMP/log" 2>&1
+      - name: Encrypt the output
+        if: always()
+        env:
+          KEY: ${{ secrets.SNAPSHOT_KEY }}
+        run: |
+          printf '%s' "$KEY" | gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 -o "$RUNNER_TEMP/log.gpg" "$RUNNER_TEMP/log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.os }}
+          path: ${{ runner.temp }}/log.gpg
+          retention-days: 1
+      # The built files, for ci-run.sh to fetch: encrypted like the log, gone after a day.
+      - name: Encrypt the build
+        id: build
+        env:
+          KEY: ${{ secrets.SNAPSHOT_KEY }}
+        run: |
+          exec >>"$RUNNER_TEMP/log.build" 2>&1
+          [ -d dist ] && [ -n "$(ls -A dist)" ] || exit 0
+          tar -cf "$RUNNER_TEMP/dist.tar" -C dist .
+          printf '%s' "$KEY" | gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 -o "$RUNNER_TEMP/dist.gpg" "$RUNNER_TEMP/dist.tar"
+          echo "made=yes" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.build.outputs.made == 'yes'
+        with:
+          name: dist-${{ matrix.os }}
+          path: ${{ runner.temp }}/dist.gpg
+          retention-days: 1
